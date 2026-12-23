@@ -202,7 +202,7 @@ class NeuralBackendTests(TempHome):
 
     def test_streaming_plays_every_chunk_in_order(self) -> None:
         played: list[str] = []
-        def fake_play(argv: list[str], wait: bool) -> int:
+        def fake_play(argv: list[str], wait: bool, token: str) -> int:
             played.append(argv[-1].rsplit("/", 1)[-1]); return 0
         with mock.patch.object(backends, "neural_available", return_value=True), \
                 mock.patch.object(backends, "_warm_voice_request", side_effect=self._fake_warm(3)), \
@@ -212,14 +212,14 @@ class NeuralBackendTests(TempHome):
 
     def test_streaming_stops_when_player_is_stopped(self) -> None:
         played: list[str] = []
-        def fake_play(argv: list[str], wait: bool) -> int:
+        def fake_play(argv: list[str], wait: bool, token: str) -> int:
             played.append(argv[-1]); return -15   # killed by Stop
         with mock.patch.object(backends, "neural_available", return_value=True), \
                 mock.patch.object(backends, "_warm_voice_request", side_effect=self._fake_warm(3)), \
                 mock.patch.object(backends, "_play", side_effect=fake_play):
             backends.NeuralBackend(config.NeuralSettings()).speak("One. Two. Three.")
         self.assertEqual(len(played), 1)
-        self.assertTrue((config.state_dir() / "stream" / "cancel").exists())
+        self.assertFalse(Path(played[0]).parent.exists())   # its removal cancels the generator
 
     def test_voice_choice_overrides_config_and_resets(self) -> None:
         settings = config.NeuralSettings(voice="bm_george")

@@ -8,7 +8,8 @@ Run with the project's TTS environment, not the main interpreter:
 
 With --serve SOCKET it stays loaded (warm) and answers requests on a local Unix socket,
 exiting by itself after --idle seconds without requests. Requests are one JSON line:
-{"text", "voice", "speed", "lang", "stream_dir"}; a "cancel" file in stream_dir stops it.
+{"text", "voice", "speed", "lang", "stream_dir"}; a "cancel" file in stream_dir, or
+removing stream_dir, stops it.
 
 With --stream-dir it writes one WAV per sentence group (000.wav, 001.wav, …) as soon as
 each is ready, then an empty "done" file, so playback can start after the first sentence.
@@ -20,6 +21,7 @@ in models/tts/ and nothing is sent anywhere.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import socket
@@ -47,16 +49,27 @@ def chunks(text: str, min_chars: int = 40) -> list[str]:
 
 def stream(kokoro, sf, text: str, d: Path, voice: str, speed: float, lang: str, t0: float,
            timing: bool = False) -> None:
+    def cancelled() -> bool:
+        return not d.exists() or (d / "cancel").exists()
+
     for i, piece in enumerate(chunks(text)):
-        if (d / "cancel").exists():
-            break
+        if cancelled():
+            return
         samples, rate = kokoro.create(piece, voice=voice, speed=speed, lang=lang)
+        if cancelled():
+            return
         tmp = d / f".{i:03d}.wav"
-        sf.write(str(tmp), samples, rate, format="WAV")
-        os.replace(tmp, d / f"{i:03d}.wav")   # appears complete, never half-written
+        try:
+            sf.write(str(tmp), samples, rate, format="WAV")
+            os.replace(tmp, d / f"{i:03d}.wav")   # appears complete, never half-written
+        except (OSError, RuntimeError):
+            if cancelled():
+                return
+            raise
         if timing:
             print(f"chunk {i} ready at {time.perf_counter() - t0:.2f}s", file=sys.stderr)
-    (d / "done").touch()
+    if not cancelled():
+        (d / "done").touch()
 
 
 def serve(kokoro, sf, path: Path, idle: float) -> int:
@@ -82,7 +95,8 @@ def serve(kokoro, sf, path: Path, idle: float) -> int:
                            float(req.get("speed", 1.0)), req.get("lang", "en-gb"), time.perf_counter())
                     conn.sendall(b"ok\n")
                 except Exception as exc:  # report and keep serving
-                    conn.sendall(f"error {type(exc).__name__}\n".encode())
+                    with contextlib.suppress(OSError):
+                        conn.sendall(f"error {type(exc).__name__}\n".encode())
     finally:
         srv.close()
         path.unlink(missing_ok=True)
@@ -114,6 +128,8 @@ def main() -> int:
         return serve(kokoro, sf, args.serve, args.idle)
     if args.out is None and args.stream_dir is None:
         ap.error("--out or --stream-dir is required")
+    if args.stream_dir is not None and not args.stream_dir.is_dir():
+        ap.error(f"no such folder: {args.stream_dir}")
 
     text = sys.stdin.read().strip()
     if not text:
