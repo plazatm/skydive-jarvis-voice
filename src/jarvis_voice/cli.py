@@ -39,11 +39,11 @@ def _cmd_say(args: argparse.Namespace) -> int:
     backend = backends.choose(cfg, allow_cloud=args.cloud, wait=True)
     print(f"[{backend.name}] {spoken}", file=sys.stderr)
     # Stop (SIGTERM from the app) must also stop the player and the voice generator.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGTERM, backends.exit_on_sigterm)
     try:
         backend.speak(spoken)
     finally:
-        backends.stop_playback()
+        backends.stop_own_player()
     return 0
 
 
@@ -120,7 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("mute").set_defaults(func=lambda _: (hook.set_muted(True), 0)[1])
     sub.add_parser("unmute").set_defaults(func=lambda _: (hook.set_muted(False), 0)[1])
-    sub.add_parser("stop", help="stop current speech").set_defaults(
+    sub.add_parser("stop", help="stop all speech in progress").set_defaults(
         func=lambda _: (backends.stop_playback(), 0)[1]
     )
     sub.add_parser("status").set_defaults(func=_cmd_status)

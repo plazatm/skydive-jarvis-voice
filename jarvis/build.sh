@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds build/Jarvis.app from Jarvis.swift with the system Swift compiler.
+# Builds build/Jarvis.app from the Swift files here with the system Swift compiler.
 #   jarvis/build.sh            build only
 #   jarvis/build.sh --install  build, then copy to ~/Applications/Jarvis.app
 #                                (quits a running copy first). The installed copy is the
@@ -12,7 +12,7 @@ APP="$HERE/build/Jarvis.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 swiftc -O -swift-version 5 -target arm64-apple-macos14.2 \
-  "$HERE/Jarvis.swift" -o "$APP/Contents/MacOS/Jarvis"
+  "$HERE"/*.swift -o "$APP/Contents/MacOS/Jarvis"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -23,6 +23,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.2.0</string>
   <key>JarvisVoiceCommand</key><string>$VOICE</string>
+  <key>NSMicrophoneUsageDescription</key><string>Jarvis listens while it is speaking so it can stop when you talk. Sound is examined on this Mac and never saved.</string>
   <key>LSMinimumSystemVersion</key><string>14.2</string>
   <key>LSUIElement</key><true/>
 </dict></plist>
