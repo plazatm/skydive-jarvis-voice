@@ -35,7 +35,7 @@ A waveform icon appears in the menu bar:
 The menu shows Skydive's state (never its task text) and has: **Stop Skydive Now**,
 **Pause/Resume Monitoring**, **Remind After** (1–30 min), **Auto-Stop When I'm Away**
 (on/off), **Auto-Stop After** (5–60 min, never shorter than the reminder), **Speak
-Reminder**, **Greet When Skydive Starts** (on by default), **Jarvis Voice** (George / Daniel, Play Sample), **Open at Login**, **Show Log**, **Quit**. Choices are saved and kept across
+Reminder**, **Greet When Skydive Starts** (on by default), **Stop When I Talk (headphones)** (off by default; asks for the Microphone the first time), **Jarvis Voice** (George / Daniel, Play Sample), **Open at Login**, **Show Log**, **Quit**. Choices are saved and kept across
 restarts. Starting Skydive itself isn't possible from outside (no supported way); start
 it as usual.
 
@@ -56,7 +56,7 @@ If a start is too quick to catch the connecting stage, there's simply no greetin
 
 | Action | How |
 |---|---|
-| Open the speak bar | **⌃⌥J**, or menu → **Speak Text…** |
+| Open the speak bar | **⌃⌥J**, or menu → **Speak Text…**. If the bar is already open, ⌃⌥J closes it, or empties it when **Stop When I Talk** is on |
 | Speak | type, then **Return** (the bar closes itself; focus never leaves your app) |
 | Close without speaking | **Esc** |
 | Stop speaking | **⌃⌥.**, or menu → **Stop Speaking** (also clears anything queued) |
@@ -99,6 +99,8 @@ Quit an `open`-launched copy with `pkill -x Jarvis`.
 | `--remind-after S` | 300 | Show the reminder after S seconds idle while listening |
 | `--snooze S` | 900 | "Keep listening" hides the reminder for S seconds |
 | `--no-speak` | speaks | Don't say "Skydive is still listening, sir." (once per reminder) |
+| `--barge-in` / `--no-barge-in` | **off** | Stop speaking when you talk, through headphones (needs Microphone, which only the menu item asks for) |
+| `--assume-headphones` | | For headphones that macOS doesn't report as headphones. Only affects Stop When I Talk |
 | `--speak-command PATH` | project's `bin/jarvis-voice` (recorded at build) | Voice for the reminder line; if missing (drive not mounted) it uses macOS `say -v Daniel` directly |
 | `--auto-stop` / `--no-auto-stop` | **on** | When on, it only counts down when Skydive has been idle *and* the keyboard and mouse have been idle for `--stop-after` (you've walked away) |
 | `--stop-after S`, `--countdown S` | 600, 30 | Auto-stop timing, only with `--auto-stop` |

@@ -13,6 +13,7 @@
 // Nothing here reads Skydive's files, memory, network traffic or private APIs.
 
 import AppKit
+import AVFoundation
 import ApplicationServices
 import CoreAudio
 import ServiceManagement
@@ -36,9 +37,11 @@ struct Settings {
     var usePanel = true               // --no-panel: ignore Skydive's panel (tests the fallback path)
     var enabled = true                // menu: Pause / Resume monitoring
     var greet = true                  // menu: Greet When Skydive Starts
+    var bargeIn = false               // menu: Stop When I Talk (opens the microphone while Jarvis speaks)
+    var assumeHeadphones = false      // --assume-headphones: for headphones macOS doesn't report as such
 
     /// Saved menu choices (UserDefaults for local.skydive-jarvis-voice.jarvis).
-    static let savedKeys = ["remindAfter", "autoStop", "stopAfter", "speak", "enabled", "greet"]
+    static let savedKeys = ["remindAfter", "autoStop", "stopAfter", "speak", "enabled", "greet", "bargeIn"]
     mutating func loadSaved() {
         let d = UserDefaults.standard
         if d.object(forKey: "remindAfter") != nil { remindAfter = d.double(forKey: "remindAfter") }
@@ -47,6 +50,7 @@ struct Settings {
         if d.object(forKey: "speak") != nil { speak = d.bool(forKey: "speak") }
         if d.object(forKey: "enabled") != nil { enabled = d.bool(forKey: "enabled") }
         if d.object(forKey: "greet") != nil { greet = d.bool(forKey: "greet") }
+        if d.object(forKey: "bargeIn") != nil { bargeIn = d.bool(forKey: "bargeIn") }
         // Default voice command: bin/jarvis-voice in the project, recorded by build.sh.
         if speakCommand.isEmpty, let path = Bundle.main.object(forInfoDictionaryKey: "JarvisVoiceCommand") as? String {
             speakCommand = path
@@ -72,6 +76,9 @@ struct Settings {
             case "--no-speak": s.speak = false
             case "--speak-command": s.speakCommand = value()
             case "--no-panel": s.usePanel = false
+            case "--barge-in": s.bargeIn = true
+            case "--no-barge-in": s.bargeIn = false
+            case "--assume-headphones": s.assumeHeadphones = true
             case "--request-accessibility": mode = "request-accessibility"
             case "--enable-login": mode = "enable-login"
             default: break   // ignore unknown (e.g. -NSDocumentRevisionsDebugMode from Xcode/open)
@@ -433,7 +440,14 @@ final class Jarvis: NSObject, NSMenuDelegate {
     var statusItem: NSStatusItem?
     lazy var voice = VoiceOut(command: s.speakCommand)
     let badge = SpeakingBadge()
-    lazy var speakBar = SpeakBar { [weak self] text in self?.voice.say(text, maxChars: 2000) }
+    lazy var bargeIn = BargeIn(voice: voice, microphone: Microphone()) { [weak self] in
+        OutputDevice.isHeadphones() || self?.s.assumeHeadphones == true
+    }
+    /// An interruption can't close an open speak bar: Skydive's remaining keystrokes would land
+    /// in the app behind it. Text already typed is dropped when it is submitted instead.
+    lazy var speakBar = SpeakBar(
+        onEdit: { [weak self] text in self?.voice.draftChanged(to: text) },
+        onSpeak: { [weak self] text in self?.voice.submitDraft(text, maxChars: 2000) })
     var lastObservation = Observation()
     var greetedThisStart = false
 
@@ -453,8 +467,17 @@ final class Jarvis: NSObject, NSMenuDelegate {
         voice.onChange = { [weak self] speaking, waiting in
             guard let self else { return }
             self.badge.update(speaking: speaking, waiting: waiting, position: self.speakBar.position)
+            self.bargeIn.update()
         }
-        Hotkeys.shared.register(speak: { [weak self] in self?.speakBar.toggle() },
+        voice.draft = { [weak self] in
+            guard let bar = self?.speakBar, bar.isVisible else { return "" }
+            return bar.field.stringValue
+        }
+        bargeIn.enabled = s.bargeIn
+        Hotkeys.shared.register(speak: { [weak self] in
+                                    guard let self else { return }
+                                    self.s.bargeIn ? self.speakBar.startOver() : self.speakBar.toggle()
+                                },
                                 stop: { [weak self] in self?.voice.stop() })
         Log.write("jarvis started remind=\(Int(s.remindAfter))s autoStop=\(s.autoStop) stop=\(Int(s.stopAfter))s accessibility=\(Stopper.trusted())")
         timer = Timer.scheduledTimer(withTimeInterval: s.poll, repeats: true) { [weak self] _ in self?.tick() }
@@ -476,6 +499,7 @@ final class Jarvis: NSObject, NSMenuDelegate {
     var lastPanel = PanelState.unavailable
 
     func tick() {
+        bargeIn.update()
         let o = Detector.observe(s)
         lastObservation = o
         updateStatusIcon(o)
@@ -649,95 +673,7 @@ final class Jarvis: NSObject, NSMenuDelegate {
     }
 }
 
-// MARK: - Jarvis voice output and speak bar
-
-/// Speaks through the project's voice engine (bin/jarvis-voice: local neural voice, warm
-/// and streaming), one utterance at a time. Local only: never passes --cloud.
-final class VoiceOut {
-    /// One spoken item: text through the engine, or a saved audio file.
-    enum Item { case text(String, Int), file(URL) }
-
-    let command: String
-    private var current: Process?
-    private var queue: [Item] = []
-    private(set) var lastText: String?
-    /// Called on the main thread whenever speaking starts/stops or the queue changes.
-    var onChange: ((_ speaking: Bool, _ waiting: Int) -> Void)?
-    var isSpeaking: Bool { current != nil || !queue.isEmpty }
-    var waiting: Int { queue.count }
-
-    init(command: String) { self.command = command }
-
-    /// Queues the text. It plays after anything already speaking finishes, so replies never
-    /// talk over each other or cut each other off.
-    func say(_ text: String, maxChars: Int = 0) {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
-        lastText = t
-        enqueue(.text(t, maxChars))
-    }
-
-    /// Queues a saved audio file (the greeting).
-    func play(_ file: URL) { enqueue(.file(file)) }
-
-    /// Silences everything: the current item and anything waiting.
-    func stop() {
-        let dropped = queue.count
-        queue.removeAll()
-        if let p = current {
-            current = nil
-            if p.isRunning { p.terminate() }   // the engine stops its player and the voice generator
-        }
-        if dropped > 0 { Log.write("stopped speaking; dropped \(dropped) waiting") }
-        notify()
-    }
-
-    private func enqueue(_ item: Item) {
-        queue.append(item)
-        if current == nil { next() } else {
-            Log.write("queued (\(queue.count) waiting)")
-            notify()
-        }
-    }
-
-    private func next() {
-        guard current == nil, !queue.isEmpty else { notify(); return }
-        let item = queue.removeFirst()
-        let p = Process()
-        switch item {
-        case .text(let t, let maxChars):
-            if FileManager.default.isExecutableFile(atPath: command) {
-                p.executableURL = URL(fileURLWithPath: command)
-                p.arguments = ["say"] + (maxChars > 0 ? ["--max-chars", String(maxChars)] : []) + ["--", t]
-            } else {
-                // Project drive not mounted: built-in British voice, directly.
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/say")
-                p.arguments = ["-v", "Daniel", "-r", "180", t]
-            }
-            Log.write("speaking (\(t.count) chars)")
-        case .file(let url):
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
-            p.arguments = [url.path]
-        }
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        p.terminationHandler = { [weak self] proc in
-            DispatchQueue.main.async {
-                guard let self, self.current === proc else { return }
-                self.current = nil
-                self.next()
-            }
-        }
-        do { try p.run(); current = p }
-        catch { Log.write("speak failed: \(error.localizedDescription)"); current = nil; next(); return }
-        notify()
-    }
-
-    private func notify() {
-        let speaking = isSpeaking, waiting = queue.count
-        DispatchQueue.main.async { self.onChange?(speaking, waiting) }
-    }
-}
+// MARK: - Speak bar
 
 /// "Jarvis speaking…" badge shown in the speak bar's corner while Jarvis talks, so you and
 /// Skydive can see when it's finished. Ignores the mouse; never takes focus.
@@ -807,9 +743,11 @@ final class SpeakingBadge: NSPanel {
 /// in front. Labelled for accessibility so Skydive can find and use it.
 final class SpeakBar: NSPanel, NSTextFieldDelegate {
     let field = NSTextField()
+    let onEdit: (String) -> Void
     let onSpeak: (String) -> Void
 
-    init(onSpeak: @escaping (String) -> Void) {
+    init(onEdit: @escaping (String) -> Void, onSpeak: @escaping (String) -> Void) {
+        self.onEdit = onEdit
         self.onSpeak = onSpeak
         super.init(contentRect: NSRect(x: 0, y: 0, width: 380, height: 44),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
@@ -882,6 +820,7 @@ final class SpeakBar: NSPanel, NSTextFieldDelegate {
     func show() {
         if isVisible { makeKey(); makeFirstResponder(field); return }   // already open: just refocus
         field.stringValue = ""
+        onEdit("")
         if let v = NSScreen.main?.visibleFrame {
             let m: CGFloat = 14
             switch position {
@@ -912,7 +851,10 @@ final class SpeakBar: NSPanel, NSTextFieldDelegate {
         }
     }
 
-    func controlTextDidChange(_ obj: Notification) { armIdleClose() }
+    func controlTextDidChange(_ obj: Notification) {
+        armIdleClose()
+        onEdit(field.stringValue)
+    }
 
     @objc func submit() {
         let text = field.stringValue
@@ -925,6 +867,13 @@ final class SpeakBar: NSPanel, NSTextFieldDelegate {
 
     func hide() { idleTimer?.invalidate(); orderOut(nil) }
     func toggle() { isVisible ? hide() : show() }
+    /// Opens the bar, or empties it if it is already open. An interrupted reply can leave it open, and
+    /// closing it then would send the answer to the app behind it.
+    func startOver() {
+        field.stringValue = ""
+        onEdit("")
+        show()
+    }
 
     // Return speaks (Shift-Return would add a line, not needed for speech); Esc closes.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
@@ -1044,6 +993,11 @@ extension Jarvis {
         stopSpeak.keyEquivalent = "."; stopSpeak.keyEquivalentModifierMask = [.control, .option]
         menu.addItem(stopSpeak)
         menu.addItem(action("Replay Last", #selector(replayLast), enabled: voice.lastText != nil))
+        menu.addItem(action("Stop When I Talk (headphones)", #selector(toggleBargeIn), on: s.bargeIn))
+        if s.bargeIn {
+            if Microphone.permission != .authorized { info("Needs Microphone permission") }
+            else if !OutputDevice.isHeadphones() && !s.assumeHeadphones { info("Off for now: not playing through headphones") }
+        }
         let posMenu = NSMenu()
         for p in SpeakBar.positions {
             let i = action(p.title, #selector(setBarPosition(_:)), on: speakBar.position == p.id)
@@ -1122,6 +1076,15 @@ extension Jarvis {
     }
     @objc func toggleSpeak() { s.speak.toggle(); save("speak", s.speak) }
     @objc func toggleGreet() { s.greet.toggle(); save("greet", s.greet) }
+    /// Switching this on is the only thing that makes macOS ask for the microphone.
+    @objc func toggleBargeIn() {
+        s.bargeIn.toggle(); save("bargeIn", s.bargeIn)
+        bargeIn.enabled = s.bargeIn
+        guard s.bargeIn, Microphone.permission == .notDetermined else { return }
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
+            DispatchQueue.main.async { Log.write("microphone permission \(granted ? "granted" : "refused")") }
+        }
+    }
     @objc func openSpeakBar() { speakBar.show() }
     @objc func setBarPosition(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
@@ -1178,56 +1141,4 @@ extension Jarvis {
     }
     @objc func showLog() { NSWorkspace.shared.open(Log.url) }
     @objc func quit() { Log.write("jarvis quit from menu"); NSApp.terminate(nil) }
-}
-
-// MARK: - Entry
-
-let (settings, mode) = Settings.parse(Array(CommandLine.arguments.dropFirst()))
-
-switch mode {
-case "status":
-    let o = Detector.observe(settings)
-    print("skydive running:     \(o.skydive.map { "yes (pid \($0.processIdentifier))" } ?? "no")")
-    print("mic capture active:  \(o.captureActive) (\(settings.captureBundleID))")
-    print("listening layer:     \(o.listeningWindow) (layer \(settings.listeningLayer), informational)")
-    print("skydive panel:       \(o.panel.rawValue)\(o.panelReadable ? "" : settings.usePanel ? " (needs Accessibility and Skydive's launcher panel)" : " (disabled by --no-panel)")")
-    print("=> listening:        \(o.listening) (from \(o.panelReadable ? "panel" : "mic capture fallback"))")
-    print("idle source:         \(o.panelReadable ? "Skydive panel activity" : "keyboard/mouse fallback")")
-    print("overlay anchor:      \(o.overlay.map { "\(Int($0.width))x\(Int($0.height)) at (\(Int($0.minX)), \(Int($0.minY)))" } ?? "none found")")
-    print("idle:                \(Int(o.idle)) s")
-    print("accessibility:       \(Stopper.trusted() ? "trusted" : "not granted")")
-case "request-accessibility":
-    // Shows macOS's own prompt, which adds Jarvis to System Settings → Accessibility.
-    // The user switches it on there; nothing is granted here.
-    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-    let trusted = AXIsProcessTrustedWithOptions(opts)
-    print("accessibility: \(trusted ? "already granted" : "prompt shown; switch Jarvis on in System Settings")")
-    Log.write("accessibility requested -> \(trusted)")
-    RunLoop.current.run(until: Date().addingTimeInterval(2))
-case "enable-login":
-    do {
-        try SMAppService.mainApp.register()
-        let st = SMAppService.mainApp.status
-        print("open at login: \(st == .enabled ? "on" : st == .requiresApproval ? "needs approval in System Settings → Login Items" : "status \(st.rawValue)")")
-        Log.write("open at login enabled via flag -> \(st.rawValue)")
-    } catch {
-        print("open at login failed: \(error.localizedDescription)"); exit(1)
-    }
-case "test-stop":
-    let result = Stopper.stop(settings)
-    print("stop result: \(result.rawValue)")
-    Log.write("test-stop -> \(result.rawValue)")
-    exit(result == .stopped ? 0 : 1)
-default:
-    let me = ProcessInfo.processInfo.processIdentifier
-    if let id = Bundle.main.bundleIdentifier,
-       NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: { $0.processIdentifier != me }) {
-        Log.write("another Jarvis is already running; exiting")
-        exit(0)
-    }
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)   // no Dock icon, never steals focus on launch
-    let jarvis = Jarvis(settings)
-    jarvis.start()
-    app.run()
 }

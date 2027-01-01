@@ -21,6 +21,8 @@ After every reply to me, also say it out loud using Jarvis:
    never get ahead of what is being said.
 Do this for every reply, including short answers, even if I don't ask.
 Never type code, file paths, passwords, keys or private details into the bar.
+If the badge disappears early because I started talking, don't repeat or finish that reply.
+Listen, then answer what I said, starting again at step 1.
 If I say "quiet" or "stop talking", press Control-Option-Period and stop speaking
 until I ask again. If the bar doesn't appear, open the app "Jarvis" and try once more.
 

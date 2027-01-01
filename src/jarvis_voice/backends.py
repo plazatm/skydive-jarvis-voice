@@ -13,10 +13,13 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -78,8 +81,28 @@ def _pid_file() -> Path:
     return state_dir() / "player.pid"
 
 
+def _stop_file() -> Path:
+    return state_dir() / "stop"
+
+
+def stop_token() -> str:
+    """Changes on every stop. A reply notes it when it starts and falls silent once it differs,
+    so a stop also counts while no player is running (between sentences, during synthesis)."""
+    try:
+        return _stop_file().read_text()
+    except OSError:
+        return ""
+
+
 def stop_playback() -> bool:
-    """Stop the player this kit last started. Returns True if one was stopped."""
+    """Stop every reply in progress. Returns True if a player was stopped."""
+    temporary = _stop_file().with_name(f"stop.{uuid.uuid4().hex}")
+    temporary.write_text(temporary.name)
+    os.replace(temporary, _stop_file())
+    return _stop_recorded_player()
+
+
+def _stop_recorded_player() -> bool:
     path = _pid_file()
     try:
         pid = int(path.read_text().strip())
@@ -106,18 +129,56 @@ def stop_playback() -> bool:
     return True
 
 
-def _play(argv: list[str], wait: bool) -> int | None:
+STOPPED = -signal.SIGTERM
+
+_player: subprocess.Popen | None = None
+_starting_player = False
+_exit_requested = False
+
+
+def exit_on_sigterm(*_: object) -> None:
+    """SIGTERM handler. Exiting while a player is being started would lose track of it and
+    leave it talking, so in that window the exit waits until the player is recorded."""
+    global _exit_requested
+    if _starting_player:
+        _exit_requested = True
+        return
+    sys.exit(143)
+
+
+def stop_own_player() -> None:
+    """Stop only the player this process started; another reply may be speaking by now."""
+    if _player is not None and _player.poll() is None:
+        _player.terminate()
+
+
+def _play(argv: list[str], wait: bool, token: str | None = None) -> int | None:
     """Start a player (stopping any earlier one). With wait, returns its exit code;
-    a negative code means it was stopped by a signal (someone pressed Stop)."""
-    stop_playback()
-    proc = subprocess.Popen(
-        argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    _pid_file().write_text(str(proc.pid))
+    a negative code means it was stopped by a signal (someone pressed Stop).
+    Plays nothing if there has been a stop since `token` was read."""
+    global _player, _starting_player
+    if token is None:
+        token = stop_token()
+    _stop_recorded_player()
+    if stop_token() != token:
+        return STOPPED
+    _starting_player = True
+    try:
+        _player = proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        _pid_file().write_text(str(proc.pid))
+    finally:
+        _starting_player = False
+    if _exit_requested:
+        sys.exit(143)
+    # A stop that landed before the pid was recorded could not signal this player.
+    if stop_token() != token:
+        proc.terminate()
     if wait:
         return proc.wait()
     return None
@@ -184,10 +245,11 @@ class ElevenLabsBackend:
         return audio
 
     def speak(self, text: str) -> None:
+        token = stop_token()
         audio = self.synthesize(text)
         clip = state_dir() / "last.mp3"
         clip.write_bytes(audio)
-        _play(["afplay", str(clip)], self.wait)
+        _play(["afplay", str(clip)], self.wait, token)
 
 
 NEURAL_PYTHON = PROJECT_ROOT / ".venv-tts" / "bin" / "python"
@@ -225,6 +287,17 @@ def set_neural_voice(voice: str | None) -> None:
 def neural_available() -> bool:
     """True when the local neural voice is installed (TTS environment, helper and model)."""
     return NEURAL_PYTHON.exists() and NEURAL_HELPER.exists() and NEURAL_MODEL.exists()
+
+
+def _remove_abandoned_streams(older_than: float = 3600.0) -> None:
+    """Clear folders left by a reply whose process was killed outright, and the single `stream`
+    folder that earlier versions kept."""
+    for folder in state_dir().glob("stream*"):
+        try:
+            if time.time() - folder.stat().st_mtime > older_than:
+                shutil.rmtree(folder, ignore_errors=True)
+        except OSError:
+            continue
 
 
 def _voice_socket() -> Path:
@@ -299,8 +372,9 @@ class NeuralBackend:
 
     def speak(self, text: str) -> None:
         if not self.wait:
+            token = stop_token()
             clip = self.synthesize(text)
-            _play(["afplay", str(clip)], self.wait)
+            _play(["afplay", str(clip)], self.wait, token)
             return
         self.speak_streaming(text)
 
@@ -308,22 +382,26 @@ class NeuralBackend:
         """Play sentence by sentence while the rest is still being generated."""
         if not neural_available():
             raise SpeechError("local neural voice not installed")
-        stream = state_dir() / "stream"
-        shutil.rmtree(stream, ignore_errors=True)
-        stream.mkdir(parents=True)
+        token = stop_token()
+        _remove_abandoned_streams()
+        # One folder per reply: the generator may still be writing the previous one.
+        stream = Path(tempfile.mkdtemp(prefix="stream-", dir=state_dir()))
         request = {
             "text": text, "voice": chosen_neural_voice(self.settings),
             "speed": self.settings.speed, "lang": self.settings.lang, "stream_dir": str(stream),
         }
-        conn = _warm_voice_request(request, self.settings.timeout_seconds)
+        conn = None
         played = 0
-        deadline = time.monotonic() + self.settings.timeout_seconds
         try:
+            conn = _warm_voice_request(request, self.settings.timeout_seconds)
+            deadline = time.monotonic() + self.settings.timeout_seconds
             index = 0
             while True:
+                if stop_token() != token:
+                    return
                 clip = stream / f"{index:03d}.wav"
                 if clip.exists():
-                    code = _play(["afplay", str(clip)], wait=True)
+                    code = _play(["afplay", str(clip)], True, token)
                     played += 1
                     if code is not None and code < 0:
                         return  # stopped by the user
@@ -341,7 +419,10 @@ class NeuralBackend:
                 raise SpeechError("neural voice produced no audio")
         finally:
             (stream / "cancel").touch()   # tell the warm voice to stop generating
-            conn.close()
+            if conn is not None:
+                conn.close()
+            # Renamed first: a clip saved during the deletion would keep the folder, without `cancel`.
+            shutil.rmtree(stream.rename(f"{stream}.old"), ignore_errors=True)
 
 
 @dataclass
@@ -364,9 +445,12 @@ class FallbackBackend:
     name: str = "fallback"
 
     def speak(self, text: str) -> None:
+        token = stop_token()
         try:
             self.primary.speak(text)
         except SpeechError as exc:
+            if stop_token() != token:
+                return
             log.warning("%s failed (%s); falling back to %s", self.primary.name, exc, self.secondary.name)
             self.secondary.speak(text)
 
